@@ -24,6 +24,37 @@ use spl_token_2022::{
 };
 use std::collections::VecDeque;
 use std::ops::{DerefMut, Mul, Neg};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn debug_escape_json(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn debug_log_swap(run_id: &str, hypothesis_id: &str, location: &str, message: &str, data: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!(
+        "{{\"sessionId\":\"03daa7\",\"runId\":\"{}\",\"hypothesisId\":\"{}\",\"location\":\"{}\",\"message\":\"{}\",\"data\":{{\"text\":\"{}\"}},\"timestamp\":{}}}\n",
+        debug_escape_json(run_id),
+        debug_escape_json(hypothesis_id),
+        debug_escape_json(location),
+        debug_escape_json(message),
+        debug_escape_json(data),
+        timestamp
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/root/web3_lab/.cursor/debug-03daa7.log")
+    {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
+}
 
 pub fn deserialize_anchor_account<T: AccountDeserialize>(account: &Account) -> Result<T> {
     let mut data: &[u8] = &account.data;
@@ -318,6 +349,26 @@ pub fn get_out_put_amount_and_remaining_accounts(
     tickarray_bitmap_extension: &TickArrayBitmapExtension,
     tick_arrays: &mut VecDeque<TickArrayState>,
 ) -> Result<(u64, VecDeque<i32>), &'static str> {
+    let log_pool_tick_current = pool_state.tick_current;
+    let log_pool_liquidity = pool_state.liquidity;
+    // #region agent log
+    debug_log_swap(
+        "swap-panic-investigation",
+        "H1_TICK_ARRAYS_EMPTY_AT_ENTRY",
+        "client/src/instructions/utils.rs:get_out_put_amount_and_remaining_accounts_entry",
+        "Entry to output amount estimation",
+        &format!(
+            "input_amount={}, sqrt_price_limit_x64={:?}, zero_for_one={}, is_base_input={}, tick_arrays_len={}, pool_tick_current={}, pool_liquidity={}",
+            input_amount,
+            sqrt_price_limit_x64,
+            zero_for_one,
+            is_base_input,
+            tick_arrays.len(),
+            log_pool_tick_current,
+            log_pool_liquidity
+        ),
+    );
+    // #endregion
     let (is_pool_current_tick_array, current_valid_tick_array_start_index) = pool_state
         .get_first_initialized_tick_array(&Some(*tickarray_bitmap_extension), zero_for_one)
         .unwrap();
@@ -379,6 +430,7 @@ fn swap_compute(
         }
     }
     let mut tick_match_current_tick_array = is_pool_current_tick_array;
+    let mut current_valid_tick_array_start_index = current_valid_tick_array_start_index;
 
     let mut state = SwapState {
         amount_specified_remaining: amount_specified,
@@ -388,7 +440,35 @@ fn swap_compute(
         liquidity: pool_state.liquidity,
     };
 
-    let mut tick_array_current = tick_arrays.pop_front().unwrap();
+    // #region agent log
+    debug_log_swap(
+        "swap-panic-investigation",
+        "H2_FIRST_POP_FRONT_EMPTY",
+        "client/src/instructions/utils.rs:swap_compute_before_first_pop_front",
+        "Before first pop_front for current tick array",
+        &format!(
+            "tick_arrays_len={}, current_valid_tick_array_start_index={}, is_pool_current_tick_array={}",
+            tick_arrays.len(),
+            current_valid_tick_array_start_index,
+            is_pool_current_tick_array
+        ),
+    );
+    // #endregion
+    let mut tick_array_current = match tick_arrays.pop_front() {
+        Some(v) => v,
+        None => {
+            // #region agent log
+            debug_log_swap(
+                "swap-panic-investigation",
+                "H2_FIRST_POP_FRONT_EMPTY",
+                "client/src/instructions/utils.rs:swap_compute_first_pop_front_none",
+                "First pop_front returned None",
+                "tick_arrays deque is empty before any step",
+            );
+            // #endregion
+            return Result::Err("tick_arrays deque is empty before swap compute");
+        }
+    };
     if tick_array_current.start_tick_index != current_valid_tick_array_start_index {
         return Result::Err("tick array start tick index does not match");
     }
@@ -425,19 +505,70 @@ fn swap_compute(
             }
         };
         if !next_initialized_tick.is_initialized() {
-            let current_valid_tick_array_start_index = pool_state
+            let next_valid_tick_array_start_index = pool_state
                 .next_initialized_tick_array_start_index(
                     &Some(*tickarray_bitmap_extension),
                     current_valid_tick_array_start_index,
                     zero_for_one,
                 )
                 .unwrap();
-            tick_array_current = tick_arrays.pop_front().unwrap();
-            if current_valid_tick_array_start_index.is_none() {
+            // #region agent log
+            debug_log_swap(
+                "swap-panic-investigation",
+                "H3_SECOND_POP_FRONT_EMPTY",
+                "client/src/instructions/utils.rs:swap_compute_before_second_pop_front",
+                "Need to advance to next tick array",
+                &format!(
+                    "remaining_tick_arrays_len={}, expected_next_start_index={:?}, loop_count={}, state_tick={}, amount_remaining={}",
+                    tick_arrays.len(),
+                    next_valid_tick_array_start_index,
+                    loop_count,
+                    state.tick,
+                    state.amount_specified_remaining
+                ),
+            );
+            // #endregion
+            if next_valid_tick_array_start_index.is_none() {
                 return Result::Err("tick array start tick index out of range limit");
             }
-            if tick_array_current.start_tick_index != current_valid_tick_array_start_index.unwrap()
-            {
+            current_valid_tick_array_start_index = next_valid_tick_array_start_index.unwrap();
+            tick_array_current = match tick_arrays.pop_front() {
+                Some(v) => v,
+                None => {
+                    // #region agent log
+                    debug_log_swap(
+                        "swap-panic-investigation",
+                        "H3_SECOND_POP_FRONT_EMPTY",
+                        "client/src/instructions/utils.rs:swap_compute_second_pop_front_none",
+                        "Second pop_front returned None",
+                        &format!(
+                            "expected_next_start_index={:?}, state_tick={}, amount_remaining={}",
+                            next_valid_tick_array_start_index,
+                            state.tick,
+                            state.amount_specified_remaining
+                        ),
+                    );
+                    // #endregion
+                    return Result::Err(
+                        "insufficient tick arrays loaded for swap path (second pop_front empty)",
+                    );
+                }
+            };
+            if tick_array_current.start_tick_index != current_valid_tick_array_start_index {
+                let loaded_start_index = tick_array_current.start_tick_index;
+                let expected_start_index = current_valid_tick_array_start_index;
+                // #region agent log
+                debug_log_swap(
+                    "swap-panic-investigation",
+                    "H4_TICK_ARRAY_ORDER_OR_POOL_MISMATCH",
+                    "client/src/instructions/utils.rs:swap_compute_start_index_mismatch",
+                    "Loaded tick array start index does not match expected",
+                    &format!(
+                        "loaded_start_index={}, expected_start_index={}",
+                        loaded_start_index, expected_start_index
+                    ),
+                );
+                // #endregion
                 return Result::Err("tick array start tick index does not match");
             }
             tick_array_start_index_vec.push_back(tick_array_current.start_tick_index);

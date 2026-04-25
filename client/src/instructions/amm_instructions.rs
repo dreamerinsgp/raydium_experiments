@@ -9,8 +9,8 @@ use solana_sdk::{
 use raydium_amm_v3::accounts as raydium_accounts;
 use raydium_amm_v3::instruction as raydium_instruction;
 use raydium_amm_v3::states::{
-    AMM_CONFIG_SEED, OBSERVATION_SEED, OPERATION_SEED, POOL_SEED, POOL_VAULT_SEED, POSITION_SEED,
-    TICK_ARRAY_SEED,
+    AMM_CONFIG_SEED, OBSERVATION_SEED, OPERATION_SEED, POOL_SEED, POOL_TICK_ARRAY_BITMAP_SEED,
+    POOL_VAULT_SEED, POSITION_SEED, TICK_ARRAY_SEED,
 };
 use std::rc::Rc;
 
@@ -127,7 +127,6 @@ pub fn create_pool_instr(
     token_mint_1: Pubkey,
     token_program_0: Pubkey,
     token_program_1: Pubkey,
-    tick_array_bitmap: Pubkey,
     sqrt_price_x64: u128,
     open_time: u64,
 ) -> Result<Vec<Instruction>> {
@@ -142,6 +141,13 @@ pub fn create_pool_instr(
             amm_config.to_bytes().as_ref(),
             token_mint_0.to_bytes().as_ref(),
             token_mint_1.to_bytes().as_ref(),
+        ],
+        &program.id(),
+    );
+    let (tick_array_bitmap, __bump) = Pubkey::find_program_address(
+        &[
+            POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(),
+            pool_account_key.to_bytes().as_ref(),
         ],
         &program.id(),
     );
@@ -189,6 +195,28 @@ pub fn create_pool_instr(
             sqrt_price_x64,
             open_time,
         })
+        .instructions()?;
+    Ok(instructions)
+}
+
+/// Sets `pool_state.status` in full (0–255). Must be called by the program `admin` key.
+/// See on-chain `PoolState` / status bits: bit set ⇒ that operation disabled.
+pub fn update_pool_status_instr(
+    config: &ClientConfig,
+    pool_id: Pubkey,
+    status: u8,
+) -> Result<Vec<Instruction>> {
+    let authority = read_keypair_file(&config.admin_path)?;
+    let url = Cluster::Custom(config.http_url.clone(), config.ws_url.clone());
+    let client = Client::new(url, Rc::new(authority));
+    let program = client.program(config.raydium_v3_program)?;
+    let instructions = program
+        .request()
+        .accounts(raydium_accounts::UpdatePoolStatus {
+            authority: program.payer(),
+            pool_state: pool_id,
+        })
+        .args(raydium_instruction::UpdatePoolStatus { status })
         .instructions()?;
     Ok(instructions)
 }
@@ -326,9 +354,10 @@ pub fn open_position_with_token22_nft_instr(
     // Client.
     let client = Client::new(url, Rc::new(payer));
     let program = client.program(config.raydium_v3_program)?;
+    // Must match on-chain `Create` ATA `authority` (position_nft_owner), not only `payer` fee wallet.
     let nft_ata_token_account =
         spl_associated_token_account::get_associated_token_address_with_program_id(
-            &program.payer(),
+            &nft_to_owner,
             &nft_mint_key,
             &spl_token_2022::id(),
         );

@@ -39,7 +39,9 @@ use instructions::token_instructions::*;
 use instructions::utils::*;
 use raydium_amm_v3::{
     libraries::{fixed_point_64, liquidity_math, tick_math},
-    states::{PoolState, TickArrayBitmapExtension, TickArrayState, POOL_TICK_ARRAY_BITMAP_SEED},
+    states::{
+        PoolState, TickArrayBitmapExtension, TickArrayState, POOL_SEED, POOL_TICK_ARRAY_BITMAP_SEED,
+    },
 };
 use spl_associated_token_account::get_associated_token_address;
 use spl_token_2022::{
@@ -185,6 +187,36 @@ fn write_keypair_file(keypair: &Keypair, outfile: &str) -> Result<String> {
 }
 fn path_is_exist(path: &str) -> bool {
     Path::new(path).exists()
+}
+
+fn debug_escape_json(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn debug_log(run_id: &str, hypothesis_id: &str, location: &str, message: &str, data: &str) {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!(
+        "{{\"sessionId\":\"03daa7\",\"runId\":\"{}\",\"hypothesisId\":\"{}\",\"location\":\"{}\",\"message\":\"{}\",\"data\":{{\"text\":\"{}\"}},\"timestamp\":{}}}\n",
+        debug_escape_json(run_id),
+        debug_escape_json(hypothesis_id),
+        debug_escape_json(location),
+        debug_escape_json(message),
+        debug_escape_json(data),
+        timestamp
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/root/web3_lab/.cursor/debug-03daa7.log")
+    {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
 }
 
 fn load_cur_and_next_five_tick_array(
@@ -338,6 +370,115 @@ fn get_nft_account_and_position_by_owner(
     position_nft_accounts
 }
 
+/// Prints SPL Token and Token-2022 accounts for `owner` from `getTokenAccountsByOwner`.
+/// If `only_associated` is true, keeps rows whose pubkey matches the canonical ATA PDA
+/// for `(owner, mint, token_program)`.
+fn list_wallet_token_accounts(
+    rpc_client: &RpcClient,
+    owner: &Pubkey,
+    only_associated: bool,
+) -> Result<()> {
+    #[derive(Debug, Clone)]
+    struct Row {
+        token_account: Pubkey,
+        mint: Pubkey,
+        token_program: Pubkey,
+        amount_ui: String,
+        is_native: bool,
+        is_associated: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for token_program in [spl_token::id(), spl_token_2022::id()] {
+        let all_tokens = rpc_client.get_token_accounts_by_owner(
+            owner,
+            TokenAccountsFilter::ProgramId(token_program),
+        )?;
+        for keyed_account in all_tokens {
+            if let UiAccountData::Json(parsed_account) = keyed_account.account.data {
+                if parsed_account.program != "spl-token"
+                    && parsed_account.program != "spl-token-2022"
+                {
+                    continue;
+                }
+                if let Ok(TokenAccountType::Account(ui_token_account)) =
+                    serde_json::from_value(parsed_account.parsed)
+                {
+                    let mint = Pubkey::from_str(&ui_token_account.mint)
+                        .map_err(|e| format_err!("invalid mint in account data: {}", e))?;
+                    let token_account = Pubkey::from_str(&keyed_account.pubkey)
+                        .map_err(|e| format_err!("invalid token account key: {}", e))?;
+                    let account_owner = Pubkey::from_str(&ui_token_account.owner)
+                        .map_err(|e| format_err!("invalid token account owner: {}", e))?;
+                    if account_owner != *owner {
+                        continue;
+                    }
+                    let amount_ui = if ui_token_account.token_amount.ui_amount_string.is_empty() {
+                        ui_token_account.token_amount.real_number_string_trimmed()
+                    } else {
+                        ui_token_account.token_amount.ui_amount_string.clone()
+                    };
+                    let expected_ata =
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
+                            owner,
+                            &mint,
+                            &token_program,
+                        );
+                    let is_associated = token_account == expected_ata;
+                    rows.push(Row {
+                        token_account,
+                        mint,
+                        token_program,
+                        amount_ui,
+                        is_native: ui_token_account.is_native,
+                        is_associated,
+                    });
+                }
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.mint.to_string().cmp(&b.mint.to_string()));
+    if only_associated {
+        rows.retain(|r| r.is_associated);
+    }
+    println!("owner: {}", owner);
+    if rows.is_empty() {
+        println!("(no matching token accounts)");
+        return Ok(());
+    }
+    if only_associated {
+        println!(
+            "{:<45}  {:<45}  {:<6}  {:<10}  {}",
+            "token_account", "mint", "program", "amount", "native_sol"
+        );
+    } else {
+        println!(
+            "{:<45}  {:<45}  {:<6}  {:<10}  {:<6}  {}",
+            "token_account", "mint", "program", "amount", "ata", "native_sol"
+        );
+    }
+    for r in &rows {
+        let prog = if r.token_program == spl_token::id() {
+            "SPL"
+        } else {
+            "2022"
+        };
+        let nat = if r.is_native { "yes" } else { "" };
+        if only_associated {
+            println!(
+                "{:<45}  {:<45}  {:<6}  {:<10}  {}",
+                r.token_account, r.mint, prog, r.amount_ui, nat
+            );
+        } else {
+            let ata = if r.is_associated { "yes" } else { "no" };
+            println!(
+                "{:<45}  {:<45}  {:<6}  {:<10}  {:<6}  {}",
+                r.token_account, r.mint, prog, r.amount_ui, ata, nat
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Parser)]
 pub struct Opts {
     #[clap(subcommand)]
@@ -407,6 +548,12 @@ pub enum CommandsName {
         #[arg(short, long, default_value_t = 0)]
         open_time: u64,
     },
+    /// Admin only: set the pool's full `status` byte (0–255). There is no on-chain "close pool";
+    /// use this to disable swap / liquidity / fee ops. Signs with `admin_path`.
+    UpdatePoolStatus {
+        pool_id: Pubkey,
+        status: u8,
+    },
     InitReward {
         open_time: u64,
         end_time: u64,
@@ -435,6 +582,9 @@ pub enum CommandsName {
         input_amount: u64,
         #[arg(short, long)]
         with_metadata: bool,
+        /// Pool PDA. Default: derived from [Pool] mint0/mint1 in `client_config.ini` (must match the pair you created the pool for).
+        #[arg(long)]
+        pool: Option<Pubkey>,
     },
     IncreaseLiquidity {
         tick_lower_price: f64,
@@ -486,6 +636,14 @@ pub enum CommandsName {
     },
     PToken {
         token: Pubkey,
+    },
+    /// List token accounts: token address, mint, and (with `--all`) whether it is a standard ATA
+    ListAtas {
+        /// Owner to query; defaults to the `payer` in client_config
+        owner: Option<Pubkey>,
+        /// Include all token accounts, not only canonical associated token accounts (ATAs)
+        #[arg(long)]
+        all: bool,
     },
     POperation,
     PObservation,
@@ -541,6 +699,12 @@ pub enum CommandsName {
     DecodeTxLog {
         tx_id: String,
     },
+    /// Print pool PDA and tick-array bitmap PDA for `config_index` + two mints (no RPC; uses `raydium_v3_program` from client_config)
+    PoolPda {
+        config_index: u16,
+        mint_a: Pubkey,
+        mint_b: Pubkey,
+    },
     GetSupportmintPda {
         mint: Pubkey,
     },
@@ -575,6 +739,44 @@ fn main() -> Result<()> {
             )
             .0;
             println!("{}", pda);
+        }
+        CommandsName::PoolPda {
+            config_index,
+            mint_a,
+            mint_b,
+        } => {
+            let mut m0 = mint_a;
+            let mut m1 = mint_b;
+            if m0 > m1 {
+                std::mem::swap(&mut m0, &mut m1);
+            }
+            let (amm_config_key, _) = Pubkey::find_program_address(
+                &[
+                    raydium_amm_v3::states::AMM_CONFIG_SEED.as_bytes(),
+                    &config_index.to_be_bytes(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            let (pool_id, pool_bump) = Pubkey::find_program_address(
+                &[
+                    POOL_SEED.as_bytes(),
+                    amm_config_key.to_bytes().as_ref(),
+                    m0.to_bytes().as_ref(),
+                    m1.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            let (bitmap_ext, _) = Pubkey::find_program_address(
+                &[
+                    POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(),
+                    pool_id.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+            println!("token_mint_0: {}  token_mint_1: {}  (sorted)", m0, m1);
+            println!("amm_config: {}", amm_config_key);
+            println!("pool_id: {}  (bump {})", pool_id, pool_bump);
+            println!("tick_array_bitmap: {}", bitmap_ext);
         }
         CommandsName::NewMint {
             authority,
@@ -674,7 +876,8 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            println!("signature: {}", signature);
+            println!("mint: {}", mint.pubkey());
         }
         CommandsName::NewToken {
             mint,
@@ -738,6 +941,8 @@ fn main() -> Result<()> {
             println!("{}", signature);
         }
         CommandsName::WrapSol { amount } => {
+            let wsol_mint = Pubkey::from_str("So11111111111111111111111111111111111111112")?;
+            let wsol_ata = get_associated_token_address(&payer.pubkey(), &wsol_mint);
             let wrap_sol_instr = wrap_sol_instr(&pool_config, amount)?;
             // send
             let signers = vec![&payer];
@@ -749,7 +954,9 @@ fn main() -> Result<()> {
                 recent_hash,
             );
             let signature = send_txn(&rpc_client, &txn, true)?;
-            println!("{}", signature);
+            println!("signature: {}", signature);
+            println!("wsol_mint: {}", wsol_mint);
+            println!("wsol_ata: {}", wsol_ata);
         }
         CommandsName::UnWrapSol { wrap_sol_account } => {
             let unwrap_sol_instr =
@@ -908,6 +1115,16 @@ fn main() -> Result<()> {
                 tick, price, sqrt_price_x64, amm_config_key
             );
 
+            let (pool_id, _pool_bump) = Pubkey::find_program_address(
+                &[
+                    raydium_amm_v3::states::POOL_SEED.as_bytes(),
+                    amm_config_key.to_bytes().as_ref(),
+                    mint0.to_bytes().as_ref(),
+                    mint1.to_bytes().as_ref(),
+                ],
+                &pool_config.raydium_v3_program,
+            );
+
             let create_pool_instr = create_pool_instr(
                 &pool_config.clone(),
                 amm_config_key,
@@ -915,7 +1132,6 @@ fn main() -> Result<()> {
                 mint1,
                 mint0_owner,
                 mint1_owner,
-                pool_config.tickarray_bitmap_extension.unwrap(),
                 sqrt_price_x64,
                 open_time,
             )?;
@@ -926,6 +1142,58 @@ fn main() -> Result<()> {
             let txn = Transaction::new_signed_with_payer(
                 &create_pool_instr,
                 Some(&payer.pubkey()),
+                &signers,
+                recent_hash,
+            );
+            let signature = send_txn(&rpc_client, &txn, true)?;
+            let pool_state: raydium_amm_v3::states::PoolState = program.account(pool_id)?;
+            // Copy fields: PoolState is repr(packed); avoid unaligned refs in println!
+            let tick_current = pool_state.tick_current;
+            let ps_sqrt = pool_state.sqrt_price_x64;
+            let liquidity = pool_state.liquidity;
+            let tick_spacing = pool_state.tick_spacing;
+            let open_time = pool_state.open_time;
+            let status = pool_state.status;
+            let amm_config_pk = pool_state.amm_config;
+            let token_mint_0 = pool_state.token_mint_0;
+            let token_mint_1 = pool_state.token_mint_1;
+            let mint_decimals_0 = pool_state.mint_decimals_0;
+            let mint_decimals_1 = pool_state.mint_decimals_1;
+            let token_vault_0 = pool_state.token_vault_0;
+            let token_vault_1 = pool_state.token_vault_1;
+            let observation_key = pool_state.observation_key;
+            let protocol_fees_token_0 = pool_state.protocol_fees_token_0;
+            let protocol_fees_token_1 = pool_state.protocol_fees_token_1;
+            let raw_onezero_ratio = instructions::utils::tick_to_price(tick_current);
+            println!("signature: {}", signature);
+            println!("pool_id: {}", pool_id);
+            println!("tick_current: {}", tick_current);
+            println!(
+                "sqrt_price_x64: {}  (raw token1/token0 ratio ~ {:.12})",
+                ps_sqrt, raw_onezero_ratio
+            );
+            println!("liquidity: {}", liquidity);
+            println!("tick_spacing: {}", tick_spacing);
+            println!("open_time: {}  status: {}", open_time, status);
+            println!("amm_config: {}", amm_config_pk);
+            println!(
+                "token_mint_0: {}  token_mint_1: {}  (decimals {} / {})",
+                token_mint_0, token_mint_1, mint_decimals_0, mint_decimals_1
+            );
+            println!("token_vault_0: {}  token_vault_1: {}", token_vault_0, token_vault_1);
+            println!("observation: {}", observation_key);
+            println!(
+                "protocol_fees: token0={}  token1={}",
+                protocol_fees_token_0, protocol_fees_token_1
+            );
+        }
+        CommandsName::UpdatePoolStatus { pool_id, status } => {
+            let ix = update_pool_status_instr(&pool_config.clone(), pool_id, status)?;
+            let signers = vec![&admin];
+            let recent_hash = rpc_client.get_latest_blockhash()?;
+            let txn = Transaction::new_signed_with_payer(
+                &ix,
+                Some(&admin.pubkey()),
                 &signers,
                 recent_hash,
             );
@@ -1076,10 +1344,148 @@ fn main() -> Result<()> {
             is_base_0,
             input_amount,
             with_metadata,
+            pool: pool_arg,
         } => {
-            // load pool to get observation
-            let pool: raydium_amm_v3::states::PoolState =
-                program.account(pool_config.pool_id_account.unwrap())?;
+            let pool_id_source = if pool_arg.is_some() {
+                "cli_arg"
+            } else if pool_config.pool_id_account.is_some() {
+                "config_pool_id_account"
+            } else {
+                "missing"
+            };
+            let pool_id = pool_arg.or(pool_config.pool_id_account).ok_or_else(|| {
+                format_err!(
+                    "set [Pool] mint0/mint1 in client_config (mint0 < mint1), or pass --pool <POOL_PUBKEY>. \
+                     Derive: ./target/release/client pool-pda <config_index> <mint_a> <mint_b>"
+                )
+            })?;
+            let expected_pool_from_config = if let (Some(m0), Some(m1)) = (pool_config.mint0, pool_config.mint1) {
+                let mut mint_0 = m0;
+                let mut mint_1 = m1;
+                if mint_0 > mint_1 {
+                    std::mem::swap(&mut mint_0, &mut mint_1);
+                }
+                Some(
+                    Pubkey::find_program_address(
+                        &[
+                            POOL_SEED.as_bytes(),
+                            pool_config.amm_config_key.to_bytes().as_ref(),
+                            mint_0.to_bytes().as_ref(),
+                            mint_1.to_bytes().as_ref(),
+                        ],
+                        &pool_config.raydium_v3_program,
+                    )
+                    .0,
+                )
+            } else {
+                None
+            };
+            // #region agent log
+            debug_log(
+                "open-position-initial",
+                "H1_POOL_ID_SOURCE",
+                "client/src/main.rs:open_position_pool_id_source",
+                "Resolved pool id source and selected pool id",
+                &format!(
+                    "source={}, pool_id={}, config_pool_id={:?}, cli_pool_arg={:?}",
+                    pool_id_source, pool_id, pool_config.pool_id_account, pool_arg
+                ),
+            );
+            // #endregion
+            // #region agent log
+            debug_log(
+                "open-position-initial",
+                "H2_POOL_PDA_MATCH",
+                "client/src/main.rs:open_position_expected_pool_pda",
+                "Compare selected pool id vs PDA derived from config mints",
+                &format!(
+                    "expected_pool_from_config={:?}, selected_pool={}, match={}",
+                    expected_pool_from_config,
+                    pool_id,
+                    expected_pool_from_config.map(|p| p == pool_id).unwrap_or(false)
+                ),
+            );
+            // #endregion
+            // #region agent log
+            debug_log(
+                "open-position-initial",
+                "H3_RPC_OR_PROGRAM_MISMATCH",
+                "client/src/main.rs:open_position_rpc_program_context",
+                "RPC endpoint and program id used before loading pool account",
+                &format!(
+                    "http_url={}, ws_url={}, raydium_program={}, payer={}",
+                    pool_config.http_url,
+                    pool_config.ws_url,
+                    pool_config.raydium_v3_program,
+                    payer.pubkey()
+                ),
+            );
+            // #endregion
+            // #region agent log
+            let mint0_exists = pool_config
+                .mint0
+                .map(|m| rpc_client.get_account(&m).is_ok())
+                .unwrap_or(false);
+            let mint1_exists = pool_config
+                .mint1
+                .map(|m| rpc_client.get_account(&m).is_ok())
+                .unwrap_or(false);
+            let pool_exists = rpc_client.get_account(&pool_id).is_ok();
+            let current_slot = rpc_client.get_slot().unwrap_or_default();
+            debug_log(
+                "open-position-initial",
+                "H5_CHAIN_STATE_PRECHECK",
+                "client/src/main.rs:open_position_chain_state_precheck",
+                "Precheck existence of config mints and target pool account",
+                &format!(
+                    "slot={}, mint0={:?}, mint0_exists={}, mint1={:?}, mint1_exists={}, pool_id={}, pool_exists={}",
+                    current_slot,
+                    pool_config.mint0,
+                    mint0_exists,
+                    pool_config.mint1,
+                    mint1_exists,
+                    pool_id,
+                    pool_exists
+                ),
+            );
+            // #endregion
+            let pool: raydium_amm_v3::states::PoolState = program
+                .account(pool_id)
+                .map_err(|e| {
+                    // #region agent log
+                    debug_log(
+                        "open-position-initial",
+                        "H4_POOL_ACCOUNT_LOAD_RESULT",
+                        "client/src/main.rs:open_position_pool_load_error",
+                        "Pool load failed from RPC",
+                        &format!("pool_id={}, error={:#}", pool_id, e),
+                    );
+                    // #endregion
+                    format_err!(
+                        "load pool state at {}: {:#}. \
+                         If the message is 'Account not found', the pool is missing on this RPC or pool_id is wrong: \
+                         use --pool, or match [Pool] mint0/mint1 to the pair used in create-pool, and the same devnet/localhost as http_url.",
+                        pool_id,
+                        e
+                    )
+                })?;
+            // #region agent log
+            let log_pool_token_mint_0 = pool.token_mint_0;
+            let log_pool_token_mint_1 = pool.token_mint_1;
+            let log_pool_tick_spacing = pool.tick_spacing;
+            debug_log(
+                "open-position-initial",
+                "H4_POOL_ACCOUNT_LOAD_RESULT",
+                "client/src/main.rs:open_position_pool_load_ok",
+                "Pool account loaded successfully",
+                &format!(
+                    "pool_id={}, token_mint_0={}, token_mint_1={}, tick_spacing={}",
+                    pool_id, log_pool_token_mint_0, log_pool_token_mint_1, log_pool_tick_spacing
+                ),
+            );
+            // #endregion
+            let pool_token_mint_0 = pool.token_mint_0;
+            let pool_token_mint_1 = pool.token_mint_1;
 
             let tick_lower_price_x64 = price_to_sqrt_price_x64(
                 tick_lower_price,
@@ -1155,6 +1561,33 @@ fn main() -> Result<()> {
                 .checked_add(transfer_fee.1.transfer_fee)
                 .unwrap();
 
+            let user_ata0 = spl_associated_token_account::get_associated_token_address_with_program_id(
+                &payer.pubkey(),
+                &pool_token_mint_0,
+                &transfer_fee.0.owner,
+            );
+            let user_ata1 = spl_associated_token_account::get_associated_token_address_with_program_id(
+                &payer.pubkey(),
+                &pool_token_mint_1,
+                &transfer_fee.1.owner,
+            );
+            println!(
+                "user_token_0_ata: {}  user_token_1_ata: {}",
+                user_ata0, user_ata1
+            );
+            let create_user_ata0 = create_ata_token_account_instr(
+                &pool_config.clone(),
+                transfer_fee.0.owner,
+                &pool_token_mint_0,
+                &payer.pubkey(),
+            )?;
+            let create_user_ata1 = create_ata_token_account_instr(
+                &pool_config.clone(),
+                transfer_fee.1.owner,
+                &pool_token_mint_1,
+                &payer.pubkey(),
+            )?;
+
             let tick_array_lower_start_index =
                 raydium_amm_v3::states::TickArrayState::get_array_start_index(
                     tick_lower_index,
@@ -1190,7 +1623,7 @@ fn main() -> Result<()> {
             }
             let mut find_position = raydium_amm_v3::states::PersonalPositionState::default();
             for position in user_positions {
-                if position.pool_id == pool_config.pool_id_account.unwrap()
+                if position.pool_id == pool_id
                     && position.tick_lower_index == tick_lower_index
                     && position.tick_upper_index == tick_upper_index
                 {
@@ -1201,35 +1634,39 @@ fn main() -> Result<()> {
                 // personal position not exist
                 // new nft mint
                 let nft_mint = Keypair::new();
-                let mut remaining_accounts = Vec::new();
-                remaining_accounts.push(AccountMeta::new(
-                    pool_config.tickarray_bitmap_extension.unwrap(),
-                    false,
-                ));
+                // Only the default tick-array bitmap in PoolState is used for these tick arrays; omit
+                // the extension PDA. Passing it with wrong writable flags is useless and can confuse
+                // debugging. When overflow is true, the program reads remaining_accounts[0] (must be
+                // writable) — see open_position::add_liquidity.
+                let use_tickarray_bitmap_extension = pool.is_overflow_default_tickarray_bitmap(
+                    vec![
+                        tick_array_lower_start_index,
+                        tick_array_upper_start_index,
+                    ],
+                );
+                let mut remaining_accounts: Vec<AccountMeta> = Vec::new();
+                if use_tickarray_bitmap_extension {
+                    let tickarray_bitmap = TickArrayBitmapExtension::key(pool_id);
+                    remaining_accounts.push(AccountMeta::new(tickarray_bitmap, false));
+                }
 
                 let mut instructions = Vec::new();
+                instructions.extend(create_user_ata0);
+                instructions.extend(create_user_ata1);
                 let request_inits_instr =
                     ComputeBudgetInstruction::set_compute_unit_limit(1400_000u32);
                 instructions.push(request_inits_instr);
                 let open_position_instr = open_position_with_token22_nft_instr(
                     &pool_config.clone(),
-                    pool_config.pool_id_account.unwrap(),
+                    pool_id,
                     pool.token_vault_0,
                     pool.token_vault_1,
-                    pool.token_mint_0,
-                    pool.token_mint_1,
+                    pool_token_mint_0,
+                    pool_token_mint_1,
                     nft_mint.pubkey(),
                     payer.pubkey(),
-                    spl_associated_token_account::get_associated_token_address_with_program_id(
-                        &payer.pubkey(),
-                        &pool_config.mint0.unwrap(),
-                        &transfer_fee.0.owner,
-                    ),
-                    spl_associated_token_account::get_associated_token_address_with_program_id(
-                        &payer.pubkey(),
-                        &pool_config.mint1.unwrap(),
-                        &transfer_fee.1.owner,
-                    ),
+                    user_ata0,
+                    user_ata1,
                     remaining_accounts,
                     liquidity,
                     amount_0_max,
@@ -1392,11 +1829,22 @@ fn main() -> Result<()> {
                     .find(|&nft_info| nft_info.mint == find_position.nft_mint)
                     .unwrap();
                 // personal position exist
-                let mut remaining_accounts = Vec::new();
-                remaining_accounts.push(AccountMeta::new_readonly(
-                    pool_config.tickarray_bitmap_extension.unwrap(),
-                    false,
-                ));
+                let use_tickarray_bitmap_extension = pool.is_overflow_default_tickarray_bitmap(
+                    vec![
+                        tick_array_lower_start_index,
+                        tick_array_upper_start_index,
+                    ],
+                );
+                let mut remaining_accounts: Vec<AccountMeta> = Vec::new();
+                if use_tickarray_bitmap_extension {
+                    let ext = pool_config
+                        .tickarray_bitmap_extension
+                        .unwrap_or_else(|| {
+                            TickArrayBitmapExtension::key(pool_config.pool_id_account.unwrap())
+                        });
+                    // flip_tick_array_bit on the extension does load_mut — account must be writable.
+                    remaining_accounts.push(AccountMeta::new(ext, false));
+                }
 
                 let increase_instr = increase_liquidity_instr(
                     &pool_config.clone(),
@@ -1409,13 +1857,13 @@ fn main() -> Result<()> {
                     user_nft_token_info.key,
                     spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
-                        &pool_config.mint0.unwrap(),
+                        &pool.token_mint_0,
                         &transfer_fee.0.owner,
                     ),
                     spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
-                        &pool_config.mint1.unwrap(),
-                        &transfer_fee.0.owner,
+                        &pool.token_mint_1,
+                        &transfer_fee.1.owner,
                     ),
                     remaining_accounts,
                     liquidity,
@@ -1685,7 +2133,9 @@ fn main() -> Result<()> {
                     &tickarray_bitmap_extension,
                     &mut tick_arrays,
                 )
-                .unwrap();
+                .map_err(|e| {
+                    format_err!("swap precheck failed while collecting tick arrays: {}", e)
+                })?;
             println!(
                 "amount:{}, other_amount_threshold:{}",
                 amount, other_amount_threshold
@@ -1864,7 +2314,9 @@ fn main() -> Result<()> {
                     &tickarray_bitmap_extension,
                     &mut tick_arrays,
                 )
-                .unwrap();
+                .map_err(|e| {
+                    format_err!("swap-v2 precheck failed while collecting tick arrays: {}", e)
+                })?;
             println!(
                 "amount:{}, other_amount_threshold:{}",
                 amount, other_amount_threshold
@@ -2049,6 +2501,10 @@ fn main() -> Result<()> {
             println!("token_state:{:?}", token_state);
             let extensions = get_account_extensions(&token_state);
             println!("token_extensions:{:#?}", extensions);
+        }
+        CommandsName::ListAtas { owner, all } => {
+            let who = owner.unwrap_or_else(|| payer.pubkey());
+            list_wallet_token_accounts(&rpc_client, &who, !all)?;
         }
         CommandsName::POperation => {
             let (operation_account_key, __bump) = Pubkey::find_program_address(
