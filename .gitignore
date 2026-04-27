@@ -4,6 +4,11 @@
 target
 KeyPairs
 *.json
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/components.json
+!frontend/tsconfig.json
+!frontend/next-env.d.ts
 client/target
 **/*.rs.bk
 node_modules
@@ -15,3 +20,8 @@ Makefile
 sdk/node_modules
 sdk/tools
 programs/amm/proptest-regressions
+
+# Frontend
+frontend/node_modules
+frontend/.next
+frontend/out
